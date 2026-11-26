@@ -44,4 +44,4 @@ class ClienteCuradoYCava(HttpUser):
     # Peso 1: consultar qué hay que surtir (reporte con pandas)
     @task(1)
     def ver_reporte_surtir(self):
-        self.client.get("/reportes/surtir", name="/reportes/surtir")
+        self.client.get("/api/analisis/kpis", name="/api/analisis/kpis")

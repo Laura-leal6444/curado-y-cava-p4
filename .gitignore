@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .vscode/
 .venv/
+# Historial pesado: se genera con python generar_parquet.py
+ventas.parquet
+ventas.parquet.tmp

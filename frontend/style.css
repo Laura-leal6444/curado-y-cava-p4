@@ -61,3 +61,6 @@ input, select { padding: 6px; border: 1px solid var(--borde); border-radius: 6px
 pre { background: #f7f1e6; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 0.85em; }
 #form-producto { display: flex; flex-wrap: wrap; align-items: center; }
 footer { text-align: center; color: #7a6a6d; padding: 16px; font-size: 0.85em; }
+
+tr.poco td { background: #fbeaea; }
+footer a { color: #7a6a6d; }

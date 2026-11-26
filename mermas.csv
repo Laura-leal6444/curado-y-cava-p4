@@ -1,0 +1,9 @@
+﻿fecha,producto,categoria,cantidad,costo_unitario,total,motivo
+2026-10-16T20:05:00,Fruta de temporada,acompanamiento,6,25,150,fruta madura
+2026-10-19T20:05:00,Pan artesanal,acompanamiento,5,22,110,pan del día anterior
+2026-10-22T20:05:00,Queso brie,queso,2,48,96,caducado
+2026-10-26T20:05:00,Fruta de temporada,acompanamiento,8,25,200,fruta madura
+2026-10-28T20:05:00,Salami,carne,3,32,96,empaque dañado
+2026-10-31T20:05:00,Vino blanco,vino,1,250,250,botella rota
+2026-11-02T20:05:00,Pan artesanal,acompanamiento,6,22,132,pan del día anterior
+2026-11-03T20:05:00,Selva negra,carne,2,45,90,caducado

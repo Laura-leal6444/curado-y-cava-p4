@@ -5,15 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Curado &amp; Cava | Charcutería fina</title>
   <link rel="stylesheet" href="style.css">
-  <!-- Chart.js para las gráficas del dashboard -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js"></script>
 </head>
 <body>
   <header>
     <h1>Curado &amp; Cava</h1>
     <p>Charcutería fina y maridajes para compartir</p>
     <nav>
-      <a href="#dashboard">Dashboard</a>
       <a href="#tablas">Tablas</a>
       <a href="#maridajes">Maridajes</a>
       <a href="#armar">Arma tu tabla</a>
@@ -24,28 +21,6 @@
   <div id="mensaje"></div>
 
   <main>
-    <!-- DASHBOARD: tarjetas con KPIs y gráficas (los datos vienen de la API con pandas) -->
-    <section id="dashboard">
-      <h2>Dashboard de ventas</h2>
-      <div class="kpis">
-        <div class="kpi"><span class="kpi-titulo">Producto estrella</span><strong id="kpi-estrella">-</strong><small id="kpi-estrella-detalle"></small></div>
-        <div class="kpi"><span class="kpi-titulo">Ingresos totales</span><strong id="kpi-ingresos">-</strong><small id="kpi-ingresos-detalle"></small></div>
-        <div class="kpi"><span class="kpi-titulo">Transacciones</span><strong id="kpi-transacciones">-</strong><small id="kpi-unidades"></small></div>
-        <div class="kpi"><span class="kpi-titulo">Ticket promedio</span><strong id="kpi-ticket">-</strong><small>por compra</small></div>
-      </div>
-      <div class="graficas">
-        <div class="grafica grande"><h3>Ingresos por producto (top 8)</h3><canvas id="grafica-productos"></canvas></div>
-        <div class="grafica"><h3>Ingresos por categoría</h3><canvas id="grafica-categorias"></canvas></div>
-        <div class="grafica ancha"><h3>Evolución de ingresos por día</h3><canvas id="grafica-fechas"></canvas></div>
-      </div>
-      <h3>Productos por surtir</h3>
-      <p id="surtir-resumen"></p>
-      <table>
-        <thead><tr><th>Producto</th><th>Stock</th><th>Mínimo</th><th>Días que alcanza</th><th>Pedir</th></tr></thead>
-        <tbody id="tabla-surtir"></tbody>
-      </table>
-    </section>
-
     <section id="tablas">
       <h2>Tablas de la casa</h2>
       <div id="lista-tablas" class="tarjetas"></div>
@@ -79,28 +54,11 @@
         <thead><tr><th>Producto</th><th>Categoría</th><th>Precio</th><th>Stock</th><th></th></tr></thead>
         <tbody id="tabla-catalogo"></tbody>
       </table>
-
-      <h3>Registrar un producto nuevo</h3>
-      <form id="form-producto" onsubmit="agregarProducto(event)">
-        <input id="nuevo-nombre" placeholder="Nombre" required minlength="2">
-        <select id="nuevo-categoria">
-          <option value="carne">Carne fría</option>
-          <option value="queso">Queso</option>
-          <option value="vino">Vino</option>
-          <option value="acompanamiento">Acompañamiento</option>
-          <option value="canasta">Canasta</option>
-        </select>
-        <input id="nuevo-unidad" placeholder="Unidad (pieza, botella...)" value="pieza">
-        <input id="nuevo-precio" type="number" step="0.01" min="0.01" placeholder="Precio" required>
-        <input id="nuevo-costo" type="number" step="0.01" min="0" placeholder="Costo" required>
-        <input id="nuevo-cantidad" type="number" min="0" placeholder="Cantidad" required>
-        <input id="nuevo-minimo" type="number" min="0" placeholder="Stock mínimo" value="0">
-        <button type="submit">Agregar</button>
-      </form>
     </section>
   </main>
-  <footer>Curado &amp; Cava · Proyecto 3 de Programación IV</footer>
+  <footer>Curado &amp; Cava · Proyecto 4 de Programación IV · <a href="admin.html">Acceso de la tienda</a></footer>
 
-  <script src="app.js"></script>
+  <script src="comun.js"></script>
+  <script src="tienda.js"></script>
 </body>
 </html>

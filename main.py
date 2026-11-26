@@ -1,25 +1,24 @@
-### Autora: Laura Leal; Proyecto 3: Tienda "Curado & Cava" (FastAPI, CSV, pandas y Chart.js)
+### Autora: Laura Leal; Proyecto 4: Tienda "Curado & Cava" (FastAPI, CSV, Parquet, Polars y APScheduler)
 
 import asyncio
 import csv
-import json
-import math
 import os
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Literal
 
 import pandas as pd
+import polars as pl
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="API Curado & Cava")
-
-# Lock: solo deja pasar una operación a la vez, así dos clientes no se pisan al leer y escribir los CSV
+# Lock: solo deja pasar una operación a la vez, así dos clientes (o una compra y el corte de caja) no se pisan los archivos
 lock = asyncio.Lock()
 # Espera que simula la consulta a una base de datos (segundos)
 LATENCIA = 0.05
@@ -27,20 +26,30 @@ LATENCIA = 0.05
 NOMBRE_TIENDA = "Curado & Cava"
 LEMA = "Charcutería fina y maridajes para compartir"
 
+# Cada cuántos minutos se hace el Corte de Caja automático (1 para la demostración; en la tienda real sería una vez al día)
+CORTE_CADA_MINUTOS = 1
 
-# ====================== ARCHIVOS CSV (productos y ventas) ======================
-# No hay listas con productos en el código: cada petición lee productos.csv y, si cambia algo, lo reescribe
+
+# ====================== ARCHIVOS (productos.csv, ventas.csv, ventas.parquet y mermas.csv) ======================
+# productos.csv: inventario. ventas.csv: compras del turno (una fila nueva por compra).
+# ventas.parquet: historial de millones de ventas (lo crea generar_parquet.py). mermas.csv: productos perdidos.
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 RUTA_PRODUCTOS = os.path.join(CARPETA, "productos.csv")
 RUTA_VENTAS = os.path.join(CARPETA, "ventas.csv")
+RUTA_PARQUET = os.path.join(CARPETA, "ventas.parquet")
+RUTA_MERMAS = os.path.join(CARPETA, "mermas.csv")
 CAMPOS_PRODUCTOS = ["id", "categoria", "nombre", "unidad", "precio", "costo", "cantidad", "minimo"]
-CAMPOS_VENTAS = [
-    "id_venta", "fecha", "tipo", "concepto", "id_producto", "producto",
-    "categoria", "cantidad", "precio_unitario", "costo_unitario", "total",
-]
+CAMPOS_MERMAS = ["fecha", "producto", "categoria", "cantidad", "costo_unitario", "total", "motivo"]
 # utf-8-sig para que Excel muestre bien los acentos
 CODIFICACION = "utf-8-sig"
+
+# Esquema de las ventas: ventas.csv y ventas.parquet tienen exactamente estas columnas y estos tipos
+ESQUEMA_VENTAS = {
+    "id_venta": pl.Int64, "fecha": pl.String, "producto": pl.String,
+    "precio": pl.Float64, "cantidad": pl.Int64, "monto_total": pl.Float64,
+}
+CAMPOS_VENTAS = list(ESQUEMA_VENTAS)
 
 
 # Reescribe productos.csv completo con la lista que se le da
@@ -66,38 +75,63 @@ def leer_productos():
         ]
 
 
-# Lee los renglones de ventas.csv (lista vacía si el archivo todavía no existe)
-def leer_renglones_ventas():
+# Deja ventas.csv solo con la fila de encabezados (la "plantilla" lista para el siguiente turno)
+def crear_ventas_vacio():
+    with open(RUTA_VENTAS, "w", newline="", encoding="utf-8") as archivo:
+        csv.writer(archivo).writerow(CAMPOS_VENTAS)
+
+
+# Ventas de todo el historial como tabla "perezosa" de Polars: une ventas.parquet y ventas.csv en la consulta.
+# scan_* no carga nada todavía: Polars arma un plan y al final (.collect) lo ejecuta con todos los núcleos.
+# pl.concat junta las dos tablas en memoria RAM; los archivos no se tocan (por eso no hay duplicados)
+def ventas_unidas():
+    tablas = []
+    if os.path.exists(RUTA_PARQUET):
+        tablas.append(pl.scan_parquet(RUTA_PARQUET))
     if not os.path.exists(RUTA_VENTAS):
-        return []
-    with open(RUTA_VENTAS, newline="", encoding=CODIFICACION) as archivo:
-        return list(csv.DictReader(archivo))
+        crear_ventas_vacio()
+    tablas.append(pl.scan_csv(RUTA_VENTAS, schema=ESQUEMA_VENTAS))
+    return pl.concat(tablas)
 
 
-# Agrega una venta (o una merma) a ventas.csv, un renglón por producto; regresa el id de la venta
-# En una venta el total es lo cobrado (cantidad x precio); en una merma es lo perdido (cantidad x costo)
-def registrar_venta(lineas, concepto, tipo="venta"):
-    id_venta = max([int(f["id_venta"]) for f in leer_renglones_ventas()] or [0]) + 1
-    existe = os.path.exists(RUTA_VENTAS)
+# Siguiente id de venta: continúa después del más alto que haya entre el parquet y el csv
+def siguiente_id_venta():
+    maximo = ventas_unidas().select(pl.col("id_venta").max()).collect().item()
+    return (maximo or 0) + 1
+
+
+# Agrega UNA compra a ventas.csv: una fila por producto (nunca se toca ventas.parquet); regresa el id de la venta
+def registrar_venta(lineas):
+    id_venta = siguiente_id_venta()
     fecha = datetime.now().isoformat(timespec="seconds")
-
-    with open(RUTA_VENTAS, "a", newline="", encoding=CODIFICACION) as archivo:
+    with open(RUTA_VENTAS, "a", newline="", encoding="utf-8") as archivo:
         escritor = csv.DictWriter(archivo, fieldnames=CAMPOS_VENTAS)
-        if not existe:
-            escritor.writeheader()
         for linea in lineas:
-            precio = linea["precio_unitario"] if tipo == "venta" else linea["costo_unitario"]
             escritor.writerow({
-                "id_venta": id_venta, "fecha": fecha, "tipo": tipo, "concepto": concepto,
-                **linea, "total": round(linea["cantidad"] * precio, 2),
+                "id_venta": id_venta, "fecha": fecha, "producto": linea["producto"],
+                "precio": linea["precio"], "cantidad": linea["cantidad"],
+                "monto_total": round(linea["cantidad"] * linea["precio"], 2),
             })
     return id_venta
 
 
-# El id de un producto nuevo nunca se repite, ni con productos que ya se eliminaron (por el historial de ventas)
+# Agrega una merma (producto perdido) a mermas.csv
+def registrar_merma_csv(producto, cantidad, motivo):
+    existe = os.path.exists(RUTA_MERMAS)
+    with open(RUTA_MERMAS, "a", newline="", encoding=CODIFICACION) as archivo:
+        escritor = csv.DictWriter(archivo, fieldnames=CAMPOS_MERMAS)
+        if not existe:
+            escritor.writeheader()
+        escritor.writerow({
+            "fecha": datetime.now().isoformat(timespec="seconds"), "producto": producto["nombre"],
+            "categoria": producto["categoria"], "cantidad": cantidad, "costo_unitario": producto["costo"],
+            "total": round(cantidad * producto["costo"], 2), "motivo": motivo,
+        })
+
+
+# El id de un producto nuevo nunca se repite dentro del catálogo
 def siguiente_id(productos):
-    ids_ventas = [int(f["id_producto"]) for f in leer_renglones_ventas()]
-    return max([p["id"] for p in productos] + ids_ventas + [0]) + 1
+    return max([p["id"] for p in productos] + [0]) + 1
 
 
 # ====================== RECETAS DE TABLAS Y MARIDAJES ======================
@@ -159,139 +193,222 @@ def repartir_porciones(total, categorias):
     return porciones
 
 
-# ====================== ANÁLISIS CON PANDAS (lee ventas.csv) ======================
+# ====================== ANÁLISIS CON POLARS (ventas.parquet + ventas.csv) ======================
 
-# Lee ventas.csv con pandas y agrega las columnas de día y costo total
-def leer_ventas():
-    if not os.path.exists(RUTA_VENTAS):
-        return pd.DataFrame(columns=CAMPOS_VENTAS + ["dia", "costo_total"])
-    ventas = pd.read_csv(RUTA_VENTAS, encoding=CODIFICACION, parse_dates=["fecha"])
-    ventas["dia"] = ventas["fecha"].dt.strftime("%Y-%m-%d")
-    ventas["costo_total"] = ventas["cantidad"] * ventas["costo_unitario"]
-    return ventas
-
-
-# Solo las ventas (sin mermas); con sin_servicio=True también se quita el "Servicio de armado"
-def solo_ventas(sin_servicio=False):
-    ventas = leer_ventas()
-    ventas = ventas[ventas["tipo"] == "venta"]
-    if sin_servicio:
-        ventas = ventas[ventas["id_producto"] != 0]
-    return ventas
-
-
-# DataFrame -> lista de diccionarios que FastAPI sí puede convertir a JSON
+# Pasa una tabla de Polars a lista de diccionarios (así viaja como JSON hacia Chart.js)
 def a_lista(df):
-    return json.loads(df.to_json(orient="records", force_ascii=False))
+    return df.to_dicts()
+
+
+# Categoría y costo de cada producto vivo en el catálogo (para calcular utilidad y agrupar por categoría)
+# El "Servicio de armado" y los productos ya eliminados no están en el catálogo: se les pone categoría y costo aparte
+def catalogo_polars():
+    productos = leer_productos()
+    return pl.DataFrame(
+        {"producto": [p["nombre"] for p in productos], "categoria": [p["categoria"] for p in productos],
+         "costo": [p["costo"] for p in productos]},
+        schema={"producto": pl.String, "categoria": pl.String, "costo": pl.Float64},
+    )
+
+
+# Agrupa las ventas por producto y le agrega categoría y costo total (columnas auxiliares para utilidad)
+def ventas_con_costo(agrupadas):
+    return (
+        agrupadas.join(catalogo_polars(), on="producto", how="left")
+        .with_columns(
+            categoria=pl.when(pl.col("producto") == "Servicio de armado").then(pl.lit("servicio"))
+            .otherwise(pl.col("categoria").fill_null("otros")),
+            # El armado cuesta la mitad de lo que se cobra; un producto eliminado se estima con el 60 % del precio
+            costo_total=pl.when(pl.col("producto") == "Servicio de armado").then(pl.col("ingresos") * COSTO_ARMADO)
+            .when(pl.col("costo").is_null()).then(pl.col("ingresos") * 0.6)
+            .otherwise(pl.col("costo") * pl.col("unidades")),
+        )
+    )
 
 
 # KPIs para las tarjetas del dashboard
 def calcular_kpis():
-    ventas = solo_ventas()
+    ventas = ventas_unidas()
+    # Las tres consultas se ejecutan juntas y en paralelo con collect_all
+    resumen, por_producto = pl.collect_all([
+        ventas.select(
+            ingresos=pl.col("monto_total").sum(),
+            transacciones=pl.col("id_venta").n_unique(),
+            registros=pl.len(),
+        ),
+        ventas.filter(pl.col("producto") != "Servicio de armado").group_by("producto").agg(
+            unidades=pl.col("cantidad").sum(), ingresos=pl.col("monto_total").sum()),
+    ])
     kpis = {
         "ingresos_totales": 0, "total_transacciones": 0, "ticket_promedio": 0,
         "unidades_vendidas": 0, "producto_mas_comprado": None, "producto_mayor_ingreso": None,
+        "registros_analizados": 0,
     }
-    if ventas.empty:
+    fila = resumen.row(0, named=True)
+    if fila["registros"] == 0:
         return kpis
 
-    por_venta = ventas.groupby("id_venta")["total"].sum()
-    por_producto = ventas[ventas["id_producto"] != 0].groupby("producto").agg(
-        unidades=("cantidad", "sum"), ingresos=("total", "sum"))
-
-    kpis["ingresos_totales"] = round(float(ventas["total"].sum()), 2)
-    kpis["total_transacciones"] = int(por_venta.size)
-    kpis["ticket_promedio"] = round(float(por_venta.mean()), 2)
+    mas_comprado = por_producto.sort("unidades", descending=True).row(0, named=True)
+    mayor_ingreso = por_producto.sort("ingresos", descending=True).row(0, named=True)
+    kpis["ingresos_totales"] = round(fila["ingresos"], 2)
+    kpis["total_transacciones"] = fila["transacciones"]
+    kpis["ticket_promedio"] = round(fila["ingresos"] / fila["transacciones"], 2)
     kpis["unidades_vendidas"] = int(por_producto["unidades"].sum())
-    mas_comprado = por_producto["unidades"].idxmax()
-    mayor_ingreso = por_producto["ingresos"].idxmax()
-    kpis["producto_mas_comprado"] = {"nombre": mas_comprado, "unidades": int(por_producto.loc[mas_comprado, "unidades"])}
-    kpis["producto_mayor_ingreso"] = {"nombre": mayor_ingreso, "ingresos": round(float(por_producto.loc[mayor_ingreso, "ingresos"]), 2)}
+    kpis["producto_mas_comprado"] = {"nombre": mas_comprado["producto"], "unidades": mas_comprado["unidades"]}
+    kpis["producto_mayor_ingreso"] = {"nombre": mayor_ingreso["producto"], "ingresos": round(mayor_ingreso["ingresos"], 2)}
+    kpis["registros_analizados"] = fila["registros"]
     return kpis
 
 
 # Serie para gráfica de barras: unidades e ingresos de cada producto (de mayor a menor ingreso)
-def calcular_ventas_por_producto():
-    ventas = solo_ventas(sin_servicio=True)
-    if ventas.empty:
-        return []
-    tabla = ventas.groupby("producto").agg(unidades=("cantidad", "sum"), ingresos=("total", "sum"))
-    return a_lista(tabla.sort_values("ingresos", ascending=False).round(2).reset_index())
+def calcular_mas_vendidos():
+    tabla = (
+        ventas_unidas().filter(pl.col("producto") != "Servicio de armado")
+        .group_by("producto").agg(unidades=pl.col("cantidad").sum(), ingresos=pl.col("monto_total").sum())
+        .sort("ingresos", descending=True).with_columns(pl.col("ingresos").round(2))
+        .collect()
+    )
+    return a_lista(tabla)
 
 
 # Serie para gráfica de líneas: ingresos, pérdidas y utilidad de cada día
 def calcular_ingresos_por_dia():
-    datos = leer_ventas()
-    ventas = datos[datos["tipo"] == "venta"]
-    mermas = datos[datos["tipo"] == "merma"]
-    if ventas.empty:
+    por_dia_producto = (
+        ventas_unidas().with_columns(dia=pl.col("fecha").str.slice(0, 10))
+        .group_by("dia", "producto").agg(
+            unidades=pl.col("cantidad").sum(), ingresos=pl.col("monto_total").sum())
+        .collect()
+    )
+    if por_dia_producto.is_empty():
         return []
-    tabla = pd.DataFrame({
-        "ingresos": ventas.groupby("dia")["total"].sum(),
-        "costo": ventas.groupby("dia")["costo_total"].sum(),
-        "ventas": ventas.groupby("dia")["id_venta"].nunique(),
-        "perdidas": mermas.groupby("dia")["total"].sum(),
-    }).fillna(0)
-    tabla["utilidad"] = tabla["ingresos"] - tabla["costo"] - tabla["perdidas"]
-    return a_lista(tabla.drop(columns="costo").round(2).reset_index())
+    # Cuántas ventas distintas hubo cada día (una venta puede tener varios renglones)
+    ventas_por_dia = (
+        ventas_unidas().with_columns(dia=pl.col("fecha").str.slice(0, 10))
+        .group_by("dia").agg(ventas=pl.col("id_venta").n_unique()).collect()
+    )
+    tabla = (
+        ventas_con_costo(por_dia_producto).group_by("dia").agg(
+            ingresos=pl.col("ingresos").sum(), costo=pl.col("costo_total").sum())
+        .join(ventas_por_dia, on="dia").sort("dia")
+    )
+    # Las pérdidas (mermas) son pocas y viven en un CSV chico: ahí sí conviene pandas
+    mermas = leer_mermas()
+    perdidas = mermas.groupby("dia")["total"].sum() if not mermas.empty else pd.Series(dtype=float)
+    tabla = tabla.with_columns(
+        perdidas=pl.col("dia").map_elements(lambda d: float(perdidas.get(d, 0)), return_dtype=pl.Float64))
+    tabla = tabla.with_columns(utilidad=pl.col("ingresos") - pl.col("costo") - pl.col("perdidas"))
+    return a_lista(tabla.drop("costo").with_columns(pl.col(pl.Float64).round(2)))
 
 
 # Serie para gráfica de pastel: qué categorías dejan más dinero y con qué margen
 def calcular_por_categoria():
-    ventas = solo_ventas()
-    if ventas.empty:
+    por_producto = (
+        ventas_unidas().group_by("producto").agg(
+            unidades=pl.col("cantidad").sum(), ingresos=pl.col("monto_total").sum())
+        .collect()
+    )
+    if por_producto.is_empty():
         return []
-    tabla = ventas.groupby("categoria").agg(
-        unidades=("cantidad", "sum"), ingresos=("total", "sum"), costo=("costo_total", "sum"))
-    tabla["utilidad"] = tabla["ingresos"] - tabla["costo"]
-    tabla["margen_pct"] = tabla["utilidad"] / tabla["ingresos"] * 100
-    tabla = tabla.drop(columns="costo").sort_values("ingresos", ascending=False)
-    return a_lista(tabla.round(2).reset_index())
+    tabla = (
+        ventas_con_costo(por_producto).group_by("categoria").agg(
+            unidades=pl.col("unidades").sum(), ingresos=pl.col("ingresos").sum(), costo=pl.col("costo_total").sum())
+        .with_columns(utilidad=pl.col("ingresos") - pl.col("costo"))
+        .with_columns(margen_pct=pl.col("utilidad") / pl.col("ingresos") * 100)
+        .drop("costo").sort("ingresos", descending=True)
+        .with_columns(pl.col(pl.Float64).round(2))
+    )
+    return a_lista(tabla)
+
+
+# Las mermas son pocas: se leen con pandas (agrega la columna del día)
+def leer_mermas():
+    if not os.path.exists(RUTA_MERMAS):
+        return pd.DataFrame(columns=CAMPOS_MERMAS + ["dia"])
+    mermas = pd.read_csv(RUTA_MERMAS, encoding=CODIFICACION)
+    mermas["dia"] = mermas["fecha"].str.slice(0, 10)
+    return mermas
 
 
 # Qué productos se pierden más (mermas)
 def calcular_perdidas_por_producto():
-    mermas = leer_ventas()
-    mermas = mermas[mermas["tipo"] == "merma"]
+    mermas = leer_mermas()
     if mermas.empty:
         return []
     tabla = mermas.groupby("producto").agg(unidades=("cantidad", "sum"), perdida=("total", "sum"))
-    return a_lista(tabla.sort_values("perdida", ascending=False).round(2).reset_index())
+    return tabla.sort_values("perdida", ascending=False).round(2).reset_index().to_dict(orient="records")
 
 
-# Qué hay que surtir y cuánto pedir. Se toma en cuenta el stock mínimo y qué tan rápido se vende:
-#   dias_restantes = cuántos días alcanza lo que hay, según el promedio de ventas por día
-#   objetivo = lo mayor entre el doble del mínimo y lo que se vende en 14 días
-#   surtir = cuántas unidades faltan para llegar al objetivo
+# Qué hay que surtir y cuánto pedir (el inventario es chico, por eso se usa pandas):
+#   objetivo = el doble del stock mínimo; surtir = cuántas unidades faltan para llegar al objetivo
+#   Se pide surtir cuando la cantidad es menor o igual al mínimo
 def calcular_surtir():
     inv = pd.DataFrame(leer_productos(), columns=CAMPOS_PRODUCTOS)
-    datos = leer_ventas()
-    ventas = datos[(datos["tipo"] == "venta") & (datos["id_producto"] != 0)]
     vacio = {"productos_a_surtir": [], "inversion_necesaria": 0, "valor_del_inventario_a_costo": 0,
              "valor_del_inventario_a_precio_de_venta": 0}
     if inv.empty:
         return vacio
 
-    dias_periodo = 1
-    if not datos.empty:
-        dias_periodo = max((datos["fecha"].max() - datos["fecha"].min()).days + 1, 1)
-    vendido = ventas.groupby("id_producto")["cantidad"].sum()
-
-    inv["venta_diaria"] = inv["id"].map(vendido).fillna(0) / dias_periodo
-    inv["dias_restantes"] = inv["cantidad"] / inv["venta_diaria"].where(inv["venta_diaria"] > 0)
-    inv["objetivo"] = [max(m * 2, math.ceil(d * 14)) for m, d in zip(inv["minimo"], inv["venta_diaria"])]
+    inv["objetivo"] = inv["minimo"] * 2
     inv["surtir"] = (inv["objetivo"] - inv["cantidad"]).clip(lower=0)
     inv["costo_estimado"] = inv["surtir"] * inv["costo"]
 
-    urgente = (inv["cantidad"] <= inv["minimo"]) | (inv["dias_restantes"] <= 7)
-    pedido = inv[urgente & (inv["surtir"] > 0)].sort_values("dias_restantes", na_position="last")
-    columnas = ["id", "nombre", "cantidad", "minimo", "venta_diaria", "dias_restantes", "surtir", "costo_estimado"]
+    pedido = inv[(inv["cantidad"] <= inv["minimo"]) & (inv["surtir"] > 0)].sort_values("cantidad")
+    columnas = ["id", "nombre", "cantidad", "minimo", "surtir", "costo_estimado"]
     return {
-        "productos_a_surtir": a_lista(pedido[columnas].round(2)),
+        "productos_a_surtir": pedido[columnas].round(2).to_dict(orient="records"),
         "inversion_necesaria": round(float(pedido["costo_estimado"].sum()), 2),
         "valor_del_inventario_a_costo": round(float((inv["cantidad"] * inv["costo"]).sum()), 2),
         "valor_del_inventario_a_precio_de_venta": round(float((inv["cantidad"] * inv["precio"]).sum()), 2),
     }
+
+
+# Ejecuta una consulta pesada de Polars SIN bloquear a los demás clientes (en otro hilo)
+# y dentro del lock, para no leer los archivos justo a la mitad de un corte de caja (ahí saldrían duplicados)
+async def consultar(funcion):
+    async with lock:
+        return await asyncio.to_thread(funcion)
+
+
+# ====================== CORTE DE CAJA (APScheduler) ======================
+
+# Pasa las ventas de ventas.csv a ventas.parquet y deja ventas.csv solo con encabezados (se llama dentro del lock)
+def hacer_corte():
+    nuevas = pl.read_csv(RUTA_VENTAS, schema=ESQUEMA_VENTAS)
+    if nuevas.is_empty():
+        return {"mensaje": "Sin ventas nuevas, no hay nada que cortar", "ventas_archivadas": 0}
+
+    historico = [pl.read_parquet(RUTA_PARQUET)] if os.path.exists(RUTA_PARQUET) else []
+    total = pl.concat(historico + [nuevas])
+    # Se escribe en un archivo temporal y luego se reemplaza, así nunca queda un parquet a medias
+    temporal = RUTA_PARQUET + ".tmp"
+    total.write_parquet(temporal)
+    os.replace(temporal, RUTA_PARQUET)
+    crear_ventas_vacio()
+    return {"mensaje": "Corte de caja realizado", "ventas_archivadas": nuevas.height, "registros_en_parquet": total.height}
+
+
+# Tarea que APScheduler ejecuta sola cada cierto tiempo; la API sigue atendiendo clientes mientras tanto
+async def corte_de_caja():
+    async with lock:
+        resultado = await asyncio.to_thread(hacer_corte)
+    print(f"[Corte de caja {datetime.now():%H:%M:%S}] {resultado['mensaje']} ({resultado['ventas_archivadas']})")
+    return resultado
+
+
+# lifespan: lo que pasa al encender y apagar el servidor; aquí arranca y detiene el programador de tareas
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not os.path.exists(RUTA_VENTAS):
+        crear_ventas_vacio()
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(corte_de_caja, "interval", minutes=CORTE_CADA_MINUTOS, id="corte_de_caja",
+                      max_instances=1, coalesce=True)
+    scheduler.start()
+    yield
+    scheduler.shutdown(wait=False)
+
+
+app = FastAPI(title="API Curado & Cava", lifespan=lifespan)
 
 
 # ====================== LIMITADOR DE PETICIONES (middleware) ======================
@@ -362,19 +479,16 @@ def buscar(productos, producto_id: int):
     raise HTTPException(status.HTTP_404_NOT_FOUND, f"El producto {producto_id} no existe")
 
 
-# Arma el renglón que se guarda en ventas.csv
+# Arma el renglón que se guarda en ventas.csv (precio = lo que se cobró por unidad, con descuento si hay)
 def linea_de(producto, cantidad, descuento=0):
     return {
-        "id_producto": producto["id"],
         "producto": producto["nombre"],
-        "categoria": producto["categoria"],
         "cantidad": cantidad,
-        "precio_unitario": round(producto["precio"] * (1 - descuento), 2),
-        "costo_unitario": producto["costo"],
+        "precio": round(producto["precio"] * (1 - descuento), 2),
     }
 
 
-# Cobra: descuenta el stock, reescribe productos.csv y registra la venta en ventas.csv
+# Cobra: descuenta el stock, reescribe productos.csv y agrega la venta al final de ventas.csv
 # productos = lista completa leída del CSV; items = lista de (producto, cantidad) tomados de esa lista
 # armado = precio del servicio de armado (solo tablas). Se llama dentro de `async with lock`
 def cobrar(productos, items, concepto, armado=None, descuento=0):
@@ -393,14 +507,11 @@ def cobrar(productos, items, concepto, armado=None, descuento=0):
             producto["cantidad"] -= cantidad
             lineas.append(linea_de(producto, cantidad, descuento))
         if armado:
-            lineas.append({
-                "id_producto": 0, "producto": "Servicio de armado", "categoria": "servicio",
-                "cantidad": 1, "precio_unitario": armado, "costo_unitario": armado * COSTO_ARMADO,
-            })
+            lineas.append({"producto": "Servicio de armado", "cantidad": 1, "precio": armado})
 
-        id_venta = registrar_venta(lineas, concepto)
+        id_venta = registrar_venta(lineas)
         escribir_productos(productos)
-        total = sum(l["cantidad"] * l["precio_unitario"] for l in lineas)
+        total = sum(l["cantidad"] * l["precio"] for l in lineas)
         return {
             "mensaje": "Compra realizada",
             "id_venta": id_venta,
@@ -408,7 +519,7 @@ def cobrar(productos, items, concepto, armado=None, descuento=0):
             "total": round(total, 2),
             "detalle": [
                 {"producto": l["producto"], "cantidad": l["cantidad"],
-                 "subtotal": round(l["cantidad"] * l["precio_unitario"], 2)}
+                 "subtotal": round(l["cantidad"] * l["precio"], 2)}
                 for l in lineas
             ],
         }
@@ -464,7 +575,7 @@ def describir_tabla(items, config, precio):
 # Precio de un maridaje con el descuento aplicado
 def precio_maridaje(productos, maridaje):
     total = sum(
-        linea_de(buscar(productos, i), n, DESCUENTO_MARIDAJE)["precio_unitario"] * n
+        linea_de(buscar(productos, i), n, DESCUENTO_MARIDAJE)["precio"] * n
         for i, n in maridaje["productos"].items()
     )
     return round(total, 2)
@@ -547,7 +658,7 @@ async def registrar_merma(producto_id: int, merma: Merma):
         if producto["cantidad"] < merma.cantidad:
             raise HTTPException(400, f"Solo quedan {producto['cantidad']} de {producto['nombre']}")
         producto["cantidad"] -= merma.cantidad
-        registrar_venta([linea_de(producto, merma.cantidad)], f"Merma: {merma.motivo}", tipo="merma")
+        registrar_merma_csv(producto, merma.cantidad, merma.motivo)
         escribir_productos(productos)
         return {"mensaje": "Merma registrada", "producto": producto["nombre"],
                 "perdida": round(merma.cantidad * producto["costo"], 2)}
@@ -628,41 +739,48 @@ async def comprar_maridaje(maridaje_id: int):
         raise HTTPException(404, "Ese maridaje no existe")
 
 
-# ====================== ENDPOINTS: ANALÍTICOS CON PANDAS ======================
+# ====================== ENDPOINTS: ANALÍTICOS CON POLARS ======================
+# Cada GET une ventas.parquet (historial) + ventas.csv (compras recientes) en memoria y responde JSON
 
 # KPIs: producto más comprado, ingresos totales, transacciones y ticket promedio
-@app.get("/reportes/kpis")
-async def reporte_kpis():
-    return calcular_kpis()
+@app.get("/api/analisis/kpis")
+async def analisis_kpis():
+    return await consultar(calcular_kpis)
 
 
 # Serie: unidades e ingresos por producto (gráfica de barras)
-@app.get("/reportes/ventas-por-producto")
-async def reporte_por_producto():
-    return calcular_ventas_por_producto()
+@app.get("/api/analisis/mas-vendidos")
+async def analisis_mas_vendidos():
+    return await consultar(calcular_mas_vendidos)
 
 
 # Serie: evolución de ingresos por fecha (gráfica de líneas)
-@app.get("/reportes/ingresos-por-dia")
-async def reporte_por_dia():
-    return calcular_ingresos_por_dia()
+@app.get("/api/analisis/ingresos-por-dia")
+async def analisis_por_dia():
+    return await consultar(calcular_ingresos_por_dia)
 
 
 # Serie: ingresos por categoría (gráfica de pastel)
-@app.get("/reportes/categorias")
-async def reporte_categorias():
-    return calcular_por_categoria()
+@app.get("/api/analisis/categorias")
+async def analisis_categorias():
+    return await consultar(calcular_por_categoria)
 
 
-@app.get("/reportes/perdidas")
-async def reporte_perdidas():
+@app.get("/api/analisis/perdidas")
+async def analisis_perdidas():
     return calcular_perdidas_por_producto()
 
 
 # Qué productos hay que surtir y cuánto pedir
-@app.get("/reportes/surtir")
-async def reporte_surtir():
+@app.get("/api/analisis/surtir")
+async def analisis_surtir():
     return calcular_surtir()
+
+
+# Corte de caja manual (para probarlo sin esperar al programador de tareas)
+@app.post("/api/corte-de-caja")
+async def corte_manual():
+    return await corte_de_caja()
 
 
 # ====================== PÁGINA WEB ======================
